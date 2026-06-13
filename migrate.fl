@@ -1,0 +1,142 @@
+;; migrate.fl — FreeLang v11 MariaDB 마이그레이션 라이브러리
+;; 사용: (load "/path/to/migrate.fl")
+;;       (let [[$conn (mariadb_connect "127.0.0.1" 3306 "akl" "akl_pass_2026" "mydb")]]
+;;         (migrate-init $conn)
+;;         (migrate-run $conn "./migrations"))
+
+;;; ── 내부 유틸 ───────────────────────────────────────────
+
+(defn _mig-contains? [$lst $val]
+  (> (length (filter (fn [$x] (= $x $val)) $lst)) 0))
+
+(defn _mig-list-files [$path]
+  ;; 001-*.sql 형식 파일 목록 (정렬)
+  (let [[$r (shell_run (str "ls '" $path "' 2>/dev/null | grep -E '^[0-9]+.*\\.sql$' | sort"))]]
+    (if (= (get $r "code") 0)
+      (filter (fn [$f] (> (length $f) 0))
+        (str_split (str_trim (get $r "stdout")) "\n"))
+      [])))
+
+(defn _mig-file-version [$filename]
+  ;; "001-create-users.sql" → "001"
+  (first (str_split $filename "-")))
+
+(defn _mig-file-name [$filename]
+  ;; "001-create-users.sql" → "create-users"
+  (let [[$no-ext (str_replace $filename ".sql" "")]
+        [$parts  (str_split $no-ext "-")]]
+    (str_join "-" (drop 1 $parts))))
+
+(defn _mig-parse [$content]
+  ;; "-- DOWN" 구분선으로 UP/DOWN 분리
+  (let [[$parts (str_split $content "\n-- DOWN\n")]]
+    {"up"   (str_trim (first $parts))
+     "down" (if (> (length $parts) 1) (str_trim (nth $parts 1)) "")}))
+
+(defn _mig-exec-sql [$conn $sql]
+  ;; 세미콜론으로 분리해 각 statement 개별 실행
+  (let [[$stmts (filter (fn [$s] (> (length (str_trim $s)) 0))
+                  (str_split $sql ";"))]]
+    (map (fn [$stmt] (mariadb_query $conn (str (str_trim $stmt) ";"))) $stmts)))
+
+(defn _mig-applied [$conn]
+  (let [[$rows (mariadb_query $conn
+                 "SELECT version FROM _migration_history WHERE status='success' ORDER BY version")]]
+    (map (fn [$r] (get $r "version")) $rows)))
+
+;;; ── Public API ──────────────────────────────────────────
+
+(defn migrate-init [$conn]
+  ;; 이력 테이블 생성 (없으면)
+  (mariadb_query $conn
+    "CREATE TABLE IF NOT EXISTS _migration_history (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      version VARCHAR(10) NOT NULL UNIQUE,
+      name VARCHAR(200) NOT NULL,
+      executed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      checksum VARCHAR(16),
+      status VARCHAR(20) DEFAULT 'success'
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+  {"ok" true "message" "initialized"})
+
+(defn migrate-status [$conn $path]
+  ;; 현재 마이그레이션 상태 조회
+  (let [[$files   (_mig-list-files $path)]
+        [$applied (_mig-applied $conn)]
+        [$pending (filter (fn [$f]
+                    (not (_mig-contains? $applied (_mig-file-version $f))))
+                  $files)]
+        [$current (if (> (length $applied) 0)
+                    (nth $applied (- (length $applied) 1))
+                    "000")]]
+    {"current"      $current
+     "total"        (length $files)
+     "applied"      (length $applied)
+     "pending"      (length $pending)
+     "pending_list" $pending}))
+
+(defn migrate-run [$conn $path]
+  ;; 모든 pending 마이그레이션 순차 적용
+  (let [[$files   (_mig-list-files $path)]
+        [$applied (_mig-applied $conn)]
+        [$pending (filter (fn [$f]
+                    (not (_mig-contains? $applied (_mig-file-version $f))))
+                  $files)]]
+    (if (= (length $pending) 0)
+      {"ok" true "applied" 0 "message" "Already up to date"}
+      (let [[$results (map (fn [$filename]
+                        (let [[$ver     (_mig-file-version $filename)]
+                              [$name    (_mig-file-name $filename)]
+                              [$content (file_read (str $path "/" $filename))]
+                              [$parsed  (_mig-parse $content)]
+                              [$up-sql  (get $parsed "up")]
+                              [$cksum   (str (length $content))]]
+                          (try
+                            (do
+                              (mariadb_query $conn "START TRANSACTION")
+                              (_mig-exec-sql $conn $up-sql)
+                              (mariadb_query $conn
+                                (str "INSERT INTO _migration_history (version, name, checksum, status)"
+                                     " VALUES ('" $ver "', '" $name "', '" $cksum "', 'success')"))
+                              (mariadb_query $conn "COMMIT")
+                              {"ok" true "version" $ver "name" $name})
+                            (catch $e
+                              (try (mariadb_query $conn "ROLLBACK") (catch $_ nil))
+                              {"ok" false "version" $ver "error" (str $e)})))) $pending)]
+            [$failed (filter (fn [$r] (not (get $r "ok"))) $results)]]
+        {"ok"      (= (length $failed) 0)
+         "applied" (- (length $pending) (length $failed))
+         "failed"  (length $failed)
+         "results" $results}))))
+
+(defn migrate-rollback [$conn $path $steps]
+  ;; 마지막 $steps 개 롤백 (최신순)
+  (let [[$rows  (mariadb_query $conn
+                  (str "SELECT version, name FROM _migration_history"
+                       " WHERE status='success' ORDER BY version DESC LIMIT " $steps))]
+        [$files (_mig-list-files $path)]]
+    (if (= (length $rows) 0)
+      {"ok" true "rolled_back" 0 "message" "Nothing to rollback"}
+      (let [[$results (map (fn [$row]
+                        (let [[$ver   (get $row "version")]
+                              [$fname (first (filter (fn [$f] (= (_mig-file-version $f) $ver)) $files))]]
+                          (if (nil? $fname)
+                            {"ok" false "version" $ver "error" "Migration file not found"}
+                            (let [[$content (file_read (str $path "/" $fname))]
+                                  [$parsed  (_mig-parse $content)]
+                                  [$down    (get $parsed "down")]]
+                              (try
+                                (do
+                                  (mariadb_query $conn "START TRANSACTION")
+                                  (_mig-exec-sql $conn $down)
+                                  (mariadb_query $conn
+                                    (str "DELETE FROM _migration_history WHERE version='" $ver "'"))
+                                  (mariadb_query $conn "COMMIT")
+                                  {"ok" true "version" $ver})
+                                (catch $e
+                                  (try (mariadb_query $conn "ROLLBACK") (catch $_ nil))
+                                  {"ok" false "version" $ver "error" (str $e)})))))) $rows)]
+            [$failed (filter (fn [$r] (not (get $r "ok"))) $results)]]
+        {"ok"          (= (length $failed) 0)
+         "rolled_back" (- (length $rows) (length $failed))
+         "results"     $results}))))

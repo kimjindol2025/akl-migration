@@ -1,0 +1,11 @@
+{
+  "name": "akl-migration",
+  "version": "1.0.0",
+  "language": "FreeLang v11",
+  "status": "done",
+  "description": "FreeLang v11 MariaDB 스키마 마이그레이션 라이브러리 (v4 포팅)",
+  "entry": "migrate.fl",
+  "commands": {
+    "example": "node /home/kimjin/freelang-v11/bootstrap.js run example/run.fl"
+  }
+}

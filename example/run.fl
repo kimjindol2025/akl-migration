@@ -1,0 +1,22 @@
+;; example/run.fl — migrate.fl 사용 예시
+(load "../migrate.fl")
+
+(let [[$conn (mariadb_connect "127.0.0.1" 3306 "akl" "akl_pass_2026" "akl_test")]]
+
+  ;; 1. 초기화
+  (migrate-init $conn)
+
+  ;; 2. 현재 상태
+  (let [[$s (migrate-status $conn "./migrations")]]
+    (println (str "현재 버전: " (get $s "current")))
+    (println (str "적용됨: " (get $s "applied") "/" (get $s "total")))
+    (println (str "pending: " (get $s "pending"))))
+
+  ;; 3. 모두 적용
+  (let [[$r (migrate-run $conn "./migrations")]]
+    (println (str "결과: " (get $r "applied") "개 적용, " (get $r "failed") "개 실패")))
+
+  ;; 4. 롤백 (마지막 1개)
+  ;; (migrate-rollback $conn "./migrations" 1)
+
+  (println "완료"))
