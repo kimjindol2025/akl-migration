@@ -1,0 +1,85 @@
+;; tests/test_migrate.fl — akl-migration 라이브러리 테스트
+;; 실행: node /home/kimjin/freelang-v11/bootstrap.js run tests/test_migrate.fl
+
+(load "../migrate.fl")
+
+(define PASS (atom 0))
+(define FAIL (atom 0))
+
+(defn assert-eq [$label $got $expected]
+  (if (= $got $expected)
+    (do
+      (println (str "  ✅ " $label))
+      (swap! PASS + 1))
+    (do
+      (println (str "  ❌ " $label " | got=" $got " expected=" $expected))
+      (swap! FAIL + 1))))
+
+
+;; 테스트용 DB 연결 (akl_test)
+(let [[$conn (mariadb_connect "127.0.0.1" "akl" "akl_pass_2026" "akl_test")]]
+
+  ;; 테스트 환경 정리
+  (try
+    (mariadb_query $conn "DROP TABLE IF EXISTS test_items")
+    (catch $e nil))
+  (try
+    (mariadb_query $conn "DROP TABLE IF EXISTS _migration_history")
+    (catch $e nil))
+
+  ;; ── T1: migrate-init ──────────────────────────────────
+  (println "\n▶ T1: migrate-init")
+  (let [[$r (migrate-init $conn)]]
+    (assert-eq "ok=true" (get $r "ok") true))
+
+  ;; ── T2: 초기 상태 확인 ────────────────────────────────
+  (println "\n▶ T2: migrate-status (초기)")
+  (let [[$s (migrate-status $conn "./tests/migrations")]]
+    (assert-eq "current=000"  (get $s "current") "000")
+    (assert-eq "applied=0"    (get $s "applied")  0)
+    (assert-eq "pending=2"    (get $s "pending")  2)
+    (assert-eq "total=2"      (get $s "total")    2))
+
+  ;; ── T3: migrate-run (UP x2) ───────────────────────────
+  (println "\n▶ T3: migrate-run")
+  (let [[$r (migrate-run $conn "./tests/migrations")]]
+    (assert-eq "applied=2"  (get $r "applied") 2)
+    (assert-eq "failed=0"   (get $r "failed")  0))
+
+  ;; ── T4: 적용 후 상태 확인 ────────────────────────────
+  (println "\n▶ T4: migrate-status (적용 후)")
+  (let [[$s (migrate-status $conn "./tests/migrations")]]
+    (assert-eq "current=002" (get $s "current") "002")
+    (assert-eq "applied=2"   (get $s "applied")  2)
+    (assert-eq "pending=0"   (get $s "pending")  0))
+
+  ;; ── T5: 테이블 실제 존재 확인 ────────────────────────
+  (println "\n▶ T5: 테이블 존재 확인")
+  (let [[$rows (mariadb_query $conn "SHOW TABLES LIKE 'test_items'")]]
+    (assert-eq "test_items 테이블 존재" (length $rows) 1))
+
+  ;; tag 컬럼 존재 확인
+  (let [[$cols (mariadb_query $conn "SHOW COLUMNS FROM test_items LIKE 'tag'")]]
+    (assert-eq "tag 컬럼 존재" (length $cols) 1))
+
+  ;; ── T6: migrate-run 재실행 (idempotent) ──────────────
+  (println "\n▶ T6: migrate-run 재실행 (이미 최신)")
+  (let [[$r (migrate-run $conn "./tests/migrations")]]
+    (assert-eq "applied=0 (이미 최신)" (get $r "applied") 0)
+    (assert-eq "failed=0"              (get $r "failed")  0))
+
+  ;; ── T7: migrate-rollback (1단계) ─────────────────────
+  (println "\n▶ T7: migrate-rollback")
+  (let [[$r (migrate-rollback $conn "./tests/migrations" 1)]]
+    (assert-eq "rolled_back=1" (get $r "rolled_back") 1))
+
+  ;; rollback 후 tag 컬럼 사라졌는지 확인
+  (let [[$cols (mariadb_query $conn "SHOW COLUMNS FROM test_items LIKE 'tag'")]]
+    (assert-eq "tag 컬럼 제거됨" (length $cols) 0))
+
+  ;; ── 최종 결과 ────────────────────────────────────────
+  (println (str "\n────────────────────────────"))
+  (println (str "결과: " (deref PASS) " PASS / " (deref FAIL) " FAIL / " (+ (deref PASS) (deref FAIL)) " 총"))
+  (if (= (deref FAIL) 0)
+    (println "🎉 모든 테스트 통과!")
+    (println (str "❌ " (deref FAIL) "개 실패"))))
